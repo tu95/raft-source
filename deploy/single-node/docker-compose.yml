@@ -53,6 +53,8 @@ x-server-env: &server-env
   # Low-memory single-node mode: serve human unread badges, Activity, and
   # followed threads directly from PostgreSQL instead of RisingWave.
   RAFT_INBOX_POSTGRES_FALLBACK: ${RAFT_INBOX_POSTGRES_FALLBACK:-true}
+  # Optional upstream release check shown in the web top bar for owners/admins.
+  RAFT_UPSTREAM_UPDATE_REPO: ${RAFT_UPSTREAM_UPDATE_REPO:-botiverse/raft-source}
 
 x-logging: &logging
   driver: json-file

@@ -98,6 +98,7 @@ import { mySessionsRouter } from "./routes/mySessions";
 import { myDataExportsMount } from "./routes/dataExports";
 import { runWithSessionClient } from "./services/sessionClient";
 import { announcementRouter } from "./routes/announcements";
+import upstreamUpdateRouter from "./routes/upstreamUpdate";
 import { integrationInviteRouter, integrationLogoPublicRouter, integrationRouter } from "./routes/integrations";
 import {
   appInstallationRouter,
@@ -1372,6 +1373,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.use("/api/push", pushRouter);
   app.use("/api/notifications", notificationRouter);
   app.use("/api/announcements", announcementRouter);
+  app.use("/api/system/upstream-update", requireAuth, upstreamUpdateRouter);
   app.get("/api/version", (_req, res) => {
     const status = readBuildIdentityStatus();
     if (!status.ok) {

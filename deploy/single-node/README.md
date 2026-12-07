@@ -8,6 +8,7 @@
 2. **RustFS 附件直传自动配 CORS**：`bucket` 初始化容器在建桶后自动执行 `ensure-rustfs-cors.mjs`，解决浏览器跨源预签名 PUT 被拦截的问题。
 3. **内置 Web Push 浏览器通知支持**：在 `.env` 配置 VAPID 密钥即可开启桌面/移动浏览器弹窗推送。
 4. **纯 HTTP 裸 IP 兜底兼容**：`web-shim.js` 为非 HTTPS 环境补齐 `crypto.randomUUID` 与 `navigator.clipboard`（HTTPS 环境下自动空转），防止裸 IP 打开白屏。
+5. **前端上游新版本提醒**：后端 `GET /api/system/upstream-update` 每 6 小时检查一次 `RAFT_UPSTREAM_UPDATE_REPO`（默认 `botiverse/raft-source`，可设为 `off` 关闭）；发现更新版本时在网页顶栏向管理员/Owner 弹出提示，并支持一键复制给 Agent 的升级指令。
 
 ---
 

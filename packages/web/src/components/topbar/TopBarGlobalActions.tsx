@@ -2,6 +2,7 @@ import NotificationTrigger, { PendingNotificationTrigger } from "../layout/Notif
 import { useShellPending } from "../layout/shellPending";
 import { WorkingNowSummary } from "../layout/WorkingNowSummary";
 import { WebUpdateButton } from "./WebUpdateButton";
+import { UpstreamUpdateButton } from "./UpstreamUpdateButton";
 
 /**
  * The web top bar's right region: the Update button while a newer release
@@ -27,6 +28,7 @@ export function TopBarGlobalActions() {
   }
   return (
     <>
+      <UpstreamUpdateButton />
       <WebUpdateButton />
       <WorkingNowSummary variant="count" onFrame className="h-(--frame-item-height)" />
       <NotificationTrigger flavor="top-bar" />
