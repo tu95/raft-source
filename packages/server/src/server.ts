@@ -229,11 +229,17 @@ try {
   if (saltProblem) console.error(`[Slock] ${saltProblem}`);
 }
 
+const USE_POSTGRES_INBOX_FALLBACK =
+  process.env.RAFT_INBOX_POSTGRES_FALLBACK === "1" ||
+  process.env.RAFT_INBOX_POSTGRES_FALLBACK === "true";
+
 // RisingWave is a hard dependency: Activity, followed-thread stats and sidebar
 // unread are served from it only, with no Postgres fallback. A production server
-// without it would fail those reads on every request, so refuse to start.
-if (process.env.NODE_ENV === "production" && !isRisingWaveConfigured()) {
-  console.error("RISINGWAVE_DATABASE_URL environment variable is required in production (RisingWave is a hard dependency)");
+// without it would fail those reads on every request, so refuse to start —
+// unless RAFT_INBOX_POSTGRES_FALLBACK=true is explicitly opted in for
+// low-memory single-node self-hosted deployments.
+if (process.env.NODE_ENV === "production" && !isRisingWaveConfigured() && !USE_POSTGRES_INBOX_FALLBACK) {
+  console.error("RISINGWAVE_DATABASE_URL environment variable is required in production (RisingWave is a hard dependency; set RAFT_INBOX_POSTGRES_FALLBACK=true for single-node Postgres fallback)");
   process.exit(1);
 }
 
@@ -256,6 +262,12 @@ async function bootstrap() {
   // Initialize PostgreSQL database
   await initDatabase(DATABASE_URL!, DATABASE_URL_READ_REPLICA);
   console.log("[Slock] Database connected");
+
+  if (!isRisingWaveConfigured() && USE_POSTGRES_INBOX_FALLBACK) {
+    const { installRisingWaveReadReferences } = await import("./test/risingWaveReadReference");
+    installRisingWaveReadReferences();
+    console.log("[Slock] Postgres fallback enabled for Activity, followed-thread, and sidebar unread reads (RAFT_INBOX_POSTGRES_FALLBACK=true)");
+  }
 
   // Seed the cross-replica agent-config seal flag before serving traffic so new
   // replicas never send unsealed frames under `strict`, then refresh in the

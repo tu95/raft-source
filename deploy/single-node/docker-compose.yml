@@ -1,0 +1,280 @@
+# Single-node low-memory Docker Compose deployment (2 vCPU / 4 GB RAM).
+# Based on Raft Community Edition (https://github.com/botiverse/raft-source).
+#
+# Quick start:
+#   cd deploy/single-node
+#   cp .env.example .env && $EDITOR .env
+#   docker compose up -d --build
+#
+# With optional Cloudflare Tunnel (`cloudflared/config.yml` + `<uuid>.json`):
+#   docker compose --profile tunnel up -d --build
+#
+# Seed initial workspace fixture (optional, idempotent):
+#   docker compose --profile seed run --rm seed
+#
+# Note: RisingWave is intentionally omitted for small servers. Instead,
+# `RAFT_INBOX_POSTGRES_FALLBACK=true` serves human sidebar unread badges,
+# Activity inbox, and followed threads directly from PostgreSQL (0 MB extra RAM).
+
+name: raft
+
+x-server-build: &server-build
+  context: ../..
+  dockerfile: packages/server/Dockerfile
+  args:
+    RAFT_RELEASE_SHA: ${RAFT_RELEASE_SHA:-}
+    RAFT_BUILD_AT: ${RAFT_BUILD_AT:-}
+
+x-server-env: &server-env
+  DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/slock
+  REDIS_URL: redis://redis:6379
+  JWT_SECRET: ${JWT_SECRET:?set in .env}
+  AGENT_API_KEY_HMAC_SECRET: ${AGENT_API_KEY_HMAC_SECRET:?set in .env}
+  # At-rest encryption keys, both base64-encoded 32-byte keys (required on start).
+  SLOCK_PROVIDER_CREDENTIAL_KEY: ${SLOCK_PROVIDER_CREDENTIAL_KEY:?set in .env}
+  SLOCK_MCP_CREDENTIAL_KEY: ${SLOCK_MCP_CREDENTIAL_KEY:?set in .env}
+  PORT: "3001"
+  DEPLOYMENT_ENV: production
+  SERVER_URL: ${PUBLIC_URL:?set in .env}
+  APP_URL: ${PUBLIC_URL:?set in .env}
+  SHARE_BASE_URL: ${PUBLIC_URL:?set in .env}/share
+  CORS_ORIGIN: ${PUBLIC_URL:?set in .env},${EXTRA_CORS_ORIGIN:-}
+  S3_ENDPOINT: ${S3_ENDPOINT:?set in .env}
+  S3_REGION: us-east-1
+  S3_FORCE_PATH_STYLE: "true"
+  S3_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:?set in .env}
+  S3_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:?set in .env}
+  S3_ATTACHMENTS_BUCKET: ${S3_BUCKET:-raft}
+  S3_CDN_BUCKET: ${S3_BUCKET:-raft}
+  # Browser Web Push (optional; generate with `npx web-push generate-vapid-keys`).
+  VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+  VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+  VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+  # Low-memory single-node mode: serve human unread badges, Activity, and
+  # followed threads directly from PostgreSQL instead of RisingWave.
+  RAFT_INBOX_POSTGRES_FALLBACK: ${RAFT_INBOX_POSTGRES_FALLBACK:-true}
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: slock
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d slock"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+    mem_limit: 768m
+    logging: *logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+    mem_limit: 256m
+    logging: *logging
+
+  # RustFS data volume must be owned by uid 10001.
+  rustfs-chown:
+    image: postgres:16-alpine
+    volumes:
+      - rustfsdata:/data
+    command: ["sh", "-c", "chown -R 10001:10001 /data"]
+    restart: "no"
+    mem_limit: 64m
+    logging: *logging
+
+  rustfs:
+    image: mirror.gcr.io/rustfs/rustfs:latest
+    restart: unless-stopped
+    command: ["/data"]
+    environment:
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?set in .env}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?set in .env}
+      RUSTFS_CONSOLE_ENABLE: "true"
+    volumes:
+      - rustfsdata:/data
+    ports:
+      # Direct browser presigned uploads (or keep loopback-only when using tunnel/proxy)
+      - "9000:9000"
+      # Admin console on loopback only
+      - "127.0.0.1:9001:9001"
+    depends_on:
+      rustfs-chown:
+        condition: service_completed_successfully
+    mem_limit: 512m
+    logging: *logging
+
+  # Idempotent schema migrations; server waits for completion.
+  migrate:
+    build: *server-build
+    image: raft-server:local
+    command: ["pnpm", "--filter", "@botiverse/raft-server", "db:migrate:deploy"]
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/slock?options=-c%20statement_timeout%3D60000
+      SERVER_MIGRATION_EXPECTED_STATEMENT_TIMEOUT_MS: "60000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: 768m
+    logging: *logging
+
+  # Idempotent S3 bucket creation + CORS rules for browser direct presigned PUTs.
+  bucket:
+    build: *server-build
+    image: raft-server:local
+    environment:
+      S3_ENDPOINT: http://rustfs:9000
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:?set in .env}
+      S3_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:?set in .env}
+      S3_ATTACHMENTS_BUCKET: ${S3_BUCKET:-raft}
+    volumes:
+      - ./ensure-rustfs-cors.mjs:/app/packages/server/ensure-rustfs-cors.mjs:ro
+    command:
+      - sh
+      - -c
+      - |
+        cd packages/server
+        n=0
+        until node --import @oxc-node/core/register ensure-rustfs-bucket.ts; do
+          n=$$(($$n+1))
+          if [ $$n -ge 30 ]; then exit 1; fi
+          sleep 2
+        done
+        node ensure-rustfs-cors.mjs
+    depends_on:
+      rustfs:
+        condition: service_started
+    restart: "no"
+    mem_limit: 256m
+    logging: *logging
+
+  server:
+    build: *server-build
+    image: raft-server:local
+    restart: unless-stopped
+    environment: *server-env
+    expose:
+      - "3001"
+    ports:
+      - "127.0.0.1:3001:3001"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 120s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      bucket:
+        condition: service_completed_successfully
+    mem_limit: 1536m
+    logging: *logging
+
+  # Optional fixture seed (`docker compose --profile seed run --rm seed`).
+  seed:
+    profiles: ["seed"]
+    build: *server-build
+    image: raft-server:local
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/slock
+      S3_ENDPOINT: http://rustfs:9000
+      S3_REGION: us-east-1
+      S3_FORCE_PATH_STYLE: "true"
+      S3_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:?set in .env}
+      S3_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:?set in .env}
+      S3_ATTACHMENTS_BUCKET: ${S3_BUCKET:-raft}
+      S3_CDN_BUCKET: ${S3_BUCKET:-raft}
+      RAFTDEV_SEED_PASSWORD: ${RAFTDEV_SEED_PASSWORD:-}
+    command:
+      - sh
+      - -c
+      - |
+        cd packages/server
+        exec node --import @oxc-node/core/register scripts/seed.ts
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      bucket:
+        condition: service_completed_successfully
+      rustfs:
+        condition: service_started
+    restart: "no"
+    mem_limit: 512m
+    logging: *logging
+
+  web:
+    build:
+      context: ../..
+      dockerfile: deploy/single-node/Dockerfile.web
+      args:
+        VITE_API_URL: ""
+        VITE_DEPLOYMENT_ENV: "production"
+        VITE_COMMIT_SHA: ${RAFT_COMMIT_SHA:?set in .env}
+        VITE_BUILD_AT: ${RAFT_BUILD_AT:-}
+        VITE_RELEASE_BRANCH: ${RAFT_RELEASE_BRANCH:-main}
+    image: raft-web:local
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx-deploy.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./web-shim.js:/usr/share/nginx/html/secure-context-shim.js:ro
+    depends_on:
+      server:
+        condition: service_healthy
+    mem_limit: 128m
+    logging: *logging
+
+  # Optional Cloudflare Tunnel (`docker compose --profile tunnel up -d`).
+  # Prepare `./cloudflared/config.yml` and `./cloudflared/${CLOUDFLARED_TUNNEL_ID}.json` first.
+  cloudflared:
+    profiles: ["tunnel"]
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "--config", "/etc/cloudflared/config.yml", "run", "${CLOUDFLARED_TUNNEL_ID:?set in .env}"]
+    volumes:
+      - ./cloudflared/config.yml:/etc/cloudflared/config.yml:ro
+      - ./cloudflared/${CLOUDFLARED_TUNNEL_ID:?set in .env}.json:/etc/cloudflared/${CLOUDFLARED_TUNNEL_ID:?set in .env}.json:ro
+    depends_on:
+      web:
+        condition: service_started
+      rustfs:
+        condition: service_started
+    mem_limit: 128m
+    logging: *logging
+
+volumes:
+  pgdata:
+  redisdata:
+  rustfsdata:

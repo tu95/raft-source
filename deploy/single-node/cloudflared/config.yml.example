@@ -1,0 +1,13 @@
+# Copy to `cloudflared/config.yml` and place your tunnel credentials JSON at
+# `cloudflared/<YOUR_TUNNEL_ID>.json` (mode 644 so non-root cloudflared can read it).
+# Never commit real credentials JSON files.
+
+tunnel: your-cloudflare-tunnel-uuid
+credentials-file: /etc/cloudflared/your-cloudflare-tunnel-uuid.json
+
+ingress:
+  - hostname: raft.example.com
+    service: http://web:80
+  - hostname: s3.example.com
+    service: http://rustfs:9000
+  - service: http_status:404
