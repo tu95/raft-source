@@ -264,9 +264,13 @@ async function bootstrap() {
   console.log("[Slock] Database connected");
 
   if (!isRisingWaveConfigured() && USE_POSTGRES_INBOX_FALLBACK) {
-    const { installRisingWaveReadReferences } = await import("./test/risingWaveReadReference");
+    const [{ installRisingWaveReadReferences }, { installAgentInboxPostgresFallback }] = await Promise.all([
+      import("./test/risingWaveReadReference"),
+      import("./services/agentInboxReadSource"),
+    ]);
     installRisingWaveReadReferences();
-    console.log("[Slock] Postgres fallback enabled for Activity, followed-thread, and sidebar unread reads (RAFT_INBOX_POSTGRES_FALLBACK=true)");
+    installAgentInboxPostgresFallback();
+    console.log("[Slock] Postgres fallback enabled for human Activity/unread and agent inbox reads (RAFT_INBOX_POSTGRES_FALLBACK=true)");
   }
 
   // Seed the cross-replica agent-config seal flag before serving traffic so new

@@ -4,7 +4,7 @@
 
 这套 Docker Compose 配置专为 **2 vCPU / 4 GB 内存**（实测 3.4 GiB 可用内存 + Swap 稳定运行，稳态总内存约 ~2.0 GiB）的小型单机 VPS 设计，重点解决了官方架构在小机器上自建的 4 个痛点：
 
-1. **0 MB 额外内存解决「未读数 / Activity / 关注的线程」**：通过 `RAFT_INBOX_POSTGRES_FALLBACK=true` 开关，复用源码内置的 PostgreSQL 参考查询（`packages/server/src/test/risingWaveReadReference.ts`），**无需部署 RisingWave**，实测小团队规模下延迟仅 13–52ms。
+1. **0 MB 额外内存解决「未读数 / Activity / 关注的线程 / Agent 收件箱」**：通过 `RAFT_INBOX_POSTGRES_FALLBACK=true` 开关，复用源码内置的 PostgreSQL 参考查询（`risingWaveReadReference.ts` 与 `agentInboxChainReference.ts`），同时覆盖**人类网页端**和 **Agent CLI（`raft inbox check` / `raft inbox dismiss` / 断线恢复）**，**无需部署 RisingWave**，实测小团队规模下延迟仅 13–52ms。
 2. **RustFS 附件直传自动配 CORS**：`bucket` 初始化容器在建桶后自动执行 `ensure-rustfs-cors.mjs`，解决浏览器跨源预签名 PUT 被拦截的问题。
 3. **内置 Web Push 浏览器通知支持**：在 `.env` 配置 VAPID 密钥即可开启桌面/移动浏览器弹窗推送。
 4. **纯 HTTP 裸 IP 兜底兼容**：`web-shim.js` 为非 HTTPS 环境补齐 `crypto.randomUUID` 与 `navigator.clipboard`（HTTPS 环境下自动空转），防止裸 IP 打开白屏。
@@ -92,22 +92,21 @@ docker compose logs -f server
 看到以下日志说明低内存 Postgres 未读/Activity 模式已生效：
 
 ```text
-[Slock] Postgres fallback enabled for Activity, followed-thread, and sidebar unread reads (RAFT_INBOX_POSTGRES_FALLBACK=true)
+[Slock] Postgres fallback enabled for human Activity/unread and agent inbox reads (RAFT_INBOX_POSTGRES_FALLBACK=true)
 ```
 
 ---
 
 ## 已知说明与限制
 
-- **人类网页端全功能可用**：侧边栏未读红点、未读计数、Activity 收件箱、我关注的线程、实时聊天、任务、附件上传、浏览器 Web Push 均正常运行。
-- **Agent CLI 的 `raft inbox check`**：上游把 Agent 收件箱查询单独绑定在 RisingWave 物化视图上；未部署 RisingWave 时 Agent 仍能正常通过推送事件接收和回复消息（`raft message read --unread` / `raft message check` 均不受影响）。
+- **人类网页端与 Agent 收件箱全功能可用**：侧边栏未读红点、未读计数、Activity 收件箱、我关注的线程、Agent `raft inbox check` / `raft inbox dismiss` / 断线未读恢复、实时聊天、任务、附件上传、浏览器 Web Push 均正常运行，无需部署 RisingWave。
 - **私有部署安全**：`nginx-deploy.conf` 默认拦截 `/api/auth/register` 与 `/api/auth/accept-invite` 返回 403，防止公网陌生人注册；如需通过邀请链接添加团队成员（最多 5 人），删掉这两个 `location` 块并重启 `web` 即可。
 
 ---
 
 ## 跟随上游更新（Upstream Upgrade）
 
-本仓库仅对上游 `packages/server/src/server.ts` 做了极小的开关补丁，部署文件全部隔离在 `deploy/single-node/` 目录，因此升级几乎不会产生合并冲突：
+本仓库仅对上游极少量核心入口做了最小化开关补丁（`server.ts`、`channelService.ts`、`app.ts`、`TopBarGlobalActions.tsx`），新增模块与部署文件均独立存放，因此升级几乎不会产生合并冲突：
 
 ```bash
 # 1. 拉取上游最新版本（或先在 GitHub 网页点 Sync fork 再 git pull）
@@ -125,4 +124,4 @@ docker compose up -d --build
 # docker compose --profile tunnel up -d --build
 ```
 
-> 网页端不会主动检测上游 GitHub 是否有新版本，建议在 [botiverse/raft-source](https://github.com/botiverse/raft-source) 页面点击 **Watch → Custom → Releases** 订阅官方发版通知。
+> 网页端顶栏已内置针对 Owner/Admin 的上游新版本提醒（每 6 小时检查一次 `botiverse/raft-source`），同时也可以在 [botiverse/raft-source](https://github.com/botiverse/raft-source) 页面点击 **Watch → Custom → Releases** 订阅邮件通知。

@@ -54,6 +54,7 @@ import {
   type SidebarUnreadTotalsQuery,
 } from "./conversationUnreadSource";
 import { getActivityReadSourceOverride } from "./activityReadSource";
+import { getAgentInboxReadSourceOverride } from "./agentInboxReadSource";
 import {
   listSlackPairHeadsForHealth, SLACK_PAIR_HEAD_BATCH_SIZE, slackPairOutboundHold, type SlackPairOutboundHold,
 } from "./slackBridgePairQueue";
@@ -20530,7 +20531,7 @@ function toNullableNumber(value: unknown): number | null {
  */
 export async function selectAgentInboxChainRows(agentId: string): Promise<AgentInboxChainSelection> {
   const pool = getRisingWaveInboxPool();
-  if (!pool) return { source: "unavailable", reason: "rw_unconfigured" };
+  if (!pool && !getAgentInboxReadSourceOverride()) return { source: "unavailable", reason: "rw_unconfigured" };
   try {
     return { source: "chain", rows: await readAgentInboxChainRows(pool, agentId) };
   } catch (error) {
@@ -20569,7 +20570,7 @@ export type AgentInboxChainReadOptions = {
 
 /** Read one agent's rows from the agent inbox view. Throws on query failure. */
 export async function readAgentInboxChainRows(
-  pool: NonNullable<ReturnType<typeof getRisingWavePool>>,
+  pool: ReturnType<typeof getRisingWavePool>,
   agentId: string,
   opts: AgentInboxChainReadOptions = {},
 ): Promise<AgentInboxChainRow[]> {
@@ -20582,66 +20583,73 @@ export async function readAgentInboxChainRows(
  * page pages on from, so a dropped row does not hide the rows after it.
  */
 async function readAgentInboxChainPage(
-  pool: NonNullable<ReturnType<typeof getRisingWavePool>>,
+  pool: ReturnType<typeof getRisingWavePool>,
   agentId: string,
   opts: AgentInboxChainReadOptions,
 ): Promise<{ rows: AgentInboxChainRow[]; examined: AgentInboxChainRow[] }> {
-  const values: unknown[] = [agentId];
-  const where = ["agent_id = $1"];
-  if (opts.kind !== undefined) {
-    values.push(opts.kind);
-    where.push(`kind = $${values.length}`);
-  }
-  if (opts.beforeSeq !== undefined) {
-    values.push(opts.beforeSeq);
-    where.push(`activity_seq < $${values.length}`);
-  }
-  if (opts.mentionsOnly) where.push("mention_unread > 0");
-  if (opts.waitingCandidates) where.push("(mention_unread > 0 OR (kind IN ('thread', 'task') AND parent_channel_type = 'dm'))");
-  if (opts.targetIds !== undefined) {
-    values.push([...opts.targetIds]);
-    where.push(`target_id = ANY($${values.length})`);
-  }
-  let page = "";
-  if (opts.limit !== undefined) {
-    // RisingWave only accepts a constant after LIMIT (a bind parameter fails to
-    // prepare: "expects an integer ... after LIMIT, but found non-const
-    // expression"), so the validated integer is inlined.
-    const limit = Math.trunc(opts.limit);
-    if (!Number.isSafeInteger(limit) || limit < 0) throw new Error(`invalid agent inbox page limit: ${opts.limit}`);
-    page = `
+  const override = getAgentInboxReadSourceOverride();
+  let rows: AgentInboxChainRow[];
+  if (override) {
+    rows = await override.queryAgentInboxRows(agentId, opts);
+  } else {
+    if (!pool) throw new AgentInboxUnavailableError("Agent inbox source is not configured");
+    const values: unknown[] = [agentId];
+    const where = ["agent_id = $1"];
+    if (opts.kind !== undefined) {
+      values.push(opts.kind);
+      where.push(`kind = $${values.length}`);
+    }
+    if (opts.beforeSeq !== undefined) {
+      values.push(opts.beforeSeq);
+      where.push(`activity_seq < $${values.length}`);
+    }
+    if (opts.mentionsOnly) where.push("mention_unread > 0");
+    if (opts.waitingCandidates) where.push("(mention_unread > 0 OR (kind IN ('thread', 'task') AND parent_channel_type = 'dm'))");
+    if (opts.targetIds !== undefined) {
+      values.push([...opts.targetIds]);
+      where.push(`target_id = ANY($${values.length})`);
+    }
+    let page = "";
+    if (opts.limit !== undefined) {
+      // RisingWave only accepts a constant after LIMIT (a bind parameter fails to
+      // prepare: "expects an integer ... after LIMIT, but found non-const
+      // expression"), so the validated integer is inlined.
+      const limit = Math.trunc(opts.limit);
+      if (!Number.isSafeInteger(limit) || limit < 0) throw new Error(`invalid agent inbox page limit: ${opts.limit}`);
+      page = `
     ORDER BY activity_seq DESC
     LIMIT ${limit}`;
-  }
-  const read = await queryRisingWaveInbox(pool, `SELECT
+    }
+    const read = await queryRisingWaveInbox(pool, `SELECT
       target_id, storage_channel_id, kind, server_id, channel_name, channel_type, parent_message_id,
       parent_channel_id, parent_channel_name, parent_channel_type, last_read_seq, unread_count,
       first_unread_seq, latest_seq, mention_unread, max_mention_seq, subscribed, offered_unread,
       activity_seq, joined_at
     FROM ${UNIFIED_CHAIN_VIEWS.agentInbox}
     WHERE ${where.join(" AND ")}${page}`, values);
-  const rows = read.result.rows.map((row): AgentInboxChainRow => ({
-    targetId: String(row.target_id),
-    storageChannelId: String(row.storage_channel_id),
-    kind: row.kind as AgentInboxChainRow["kind"],
-    serverId: String(row.server_id),
-    channelName: String(row.channel_name),
-    channelType: row.channel_type as AgentInboxChainRow["channelType"],
-    parentMessageId: row.parent_message_id == null ? null : String(row.parent_message_id),
-    parentChannelId: row.parent_channel_id == null ? null : String(row.parent_channel_id),
-    parentChannelName: row.parent_channel_name == null ? null : String(row.parent_channel_name),
-    parentChannelType: row.parent_channel_type == null ? null : String(row.parent_channel_type),
-    lastReadSeq: Number(row.last_read_seq),
-    unreadCount: Number(row.unread_count),
-    firstUnreadSeq: toNullableNumber(row.first_unread_seq),
-    latestSeq: toNullableNumber(row.latest_seq),
-    mentionUnread: Number(row.mention_unread),
-    maxMentionSeq: toNullableNumber(row.max_mention_seq),
-    subscribed: row.subscribed === true,
-    offeredUnread: Number(row.offered_unread),
-    activitySeq: Number(row.activity_seq),
-    joinedAt: new Date(row.joined_at as string | Date),
-  }));
+    rows = read.result.rows.map((row): AgentInboxChainRow => ({
+      targetId: String(row.target_id),
+      storageChannelId: String(row.storage_channel_id),
+      kind: row.kind as AgentInboxChainRow["kind"],
+      serverId: String(row.server_id),
+      channelName: String(row.channel_name),
+      channelType: row.channel_type as AgentInboxChainRow["channelType"],
+      parentMessageId: row.parent_message_id == null ? null : String(row.parent_message_id),
+      parentChannelId: row.parent_channel_id == null ? null : String(row.parent_channel_id),
+      parentChannelName: row.parent_channel_name == null ? null : String(row.parent_channel_name),
+      parentChannelType: row.parent_channel_type == null ? null : String(row.parent_channel_type),
+      lastReadSeq: Number(row.last_read_seq),
+      unreadCount: Number(row.unread_count),
+      firstUnreadSeq: toNullableNumber(row.first_unread_seq),
+      latestSeq: toNullableNumber(row.latest_seq),
+      mentionUnread: Number(row.mention_unread),
+      maxMentionSeq: toNullableNumber(row.max_mention_seq),
+      subscribed: row.subscribed === true,
+      offeredUnread: Number(row.offered_unread),
+      activitySeq: Number(row.activity_seq),
+      joinedAt: new Date(row.joined_at as string | Date),
+    }));
+  }
   // Conversations an online conversion's switch cut the agent off from (an
   // off-server agent removed with it), while the view has not caught up:
   // dropped (conversionRevokedScopeIds).
@@ -20874,14 +20882,26 @@ export type AgentInboxTotals = { conversations: number; dms: number; mentions: n
  * query failure.
  */
 export async function readAgentInboxChainTotals(
-  pool: NonNullable<ReturnType<typeof getRisingWavePool>>,
+  pool: ReturnType<typeof getRisingWavePool>,
   agentId: string,
   historyCutoff?: Date | null,
 ): Promise<AgentInboxTotals & { messages: number }> {
   // Per server of the conversations (the rows' server_id: where a conversion
   // that cut the agent off runs, which for an agent of another server is not
   // its own), summed below.
-  const read = await queryRisingWaveInbox(pool, `SELECT
+  const override = getAgentInboxReadSourceOverride();
+  let totalRows: Array<{ server_id?: unknown; conversations?: unknown; dms?: unknown; mentions?: unknown; messages?: unknown }>;
+  if (override) {
+    totalRows = (await override.queryAgentInboxTotalsByServer(agentId)).map((entry) => ({
+      server_id: entry.serverId,
+      conversations: entry.conversations,
+      dms: entry.dms,
+      mentions: entry.mentions,
+      messages: entry.messages,
+    }));
+  } else {
+    if (!pool) throw new AgentInboxUnavailableError("Agent inbox source is not configured");
+    const read = await queryRisingWaveInbox(pool, `SELECT
       server_id,
       count(*) AS conversations,
       count(*) FILTER (WHERE kind = 'dm') AS dms,
@@ -20890,14 +20910,16 @@ export async function readAgentInboxChainTotals(
     FROM ${UNIFIED_CHAIN_VIEWS.agentInbox}
     WHERE agent_id = $1
     GROUP BY server_id`, [agentId]);
-  const serverIds = [...new Set(read.result.rows.map((entry) => entry.server_id).filter((id): id is string => typeof id === "string"))];
+    totalRows = read.result.rows;
+  }
+  const serverIds = [...new Set(totalRows.map((entry) => entry.server_id).filter((id): id is string => typeof id === "string"))];
   // Cut off from a conversation by an online conversion's switch, or on a
   // server with a history cutoff: counted from the agent's rows, that
   // conversation left out and the counts kept inside the window
   // (readAgentInboxChainRows).
   const [revoked, cutoff] = await Promise.all([
     conversionRevokedScopeIds(getDb(), serverIds, { kind: "agent", id: agentId }),
-    read.result.rows.length === 0 ? undefined : historyCutoff !== undefined ? historyCutoff ?? undefined : getAgentHistoryCutoff(agentId),
+    totalRows.length === 0 ? undefined : historyCutoff !== undefined ? historyCutoff ?? undefined : getAgentHistoryCutoff(agentId),
   ]);
   if (revoked.size > 0 || cutoff) {
     const rows = await readAgentInboxChainRows(pool, agentId, { historyCutoff: cutoff ?? null });
@@ -20908,7 +20930,7 @@ export async function readAgentInboxChainTotals(
       messages: rows.reduce((total, entry) => total + entry.offeredUnread, 0),
     };
   }
-  const sum = (key: "conversations" | "dms" | "mentions" | "messages") => read.result.rows.reduce((total, entry) => total + Number(entry[key] ?? 0), 0);
+  const sum = (key: "conversations" | "dms" | "mentions" | "messages") => totalRows.reduce((total, entry) => total + Number(entry[key] ?? 0), 0);
   return { conversations: sum("conversations"), dms: sum("dms"), mentions: sum("mentions"), messages: sum("messages") };
 }
 
@@ -20938,31 +20960,48 @@ export async function readAgentInboxChainTargetSeqs(
   agentId: string,
   targetIds: readonly string[],
 ): Promise<AgentInboxChainSeqRow[] | null> {
-  const pool = getRisingWaveInboxPool();
-  if (!pool) return null;
+  const override = getAgentInboxReadSourceOverride();
+  const pool = override ? null : getRisingWaveInboxPool();
+  if (!override && !pool) return null;
   if (targetIds.length === 0) return [];
   // A target an online conversion's switch cut the agent off from: no row and
   // no progress of its own (conversionRevokedScopeIds), whatever the view says.
   const revoked = await conversionRevokedScopeIds(getDb(), await conversationServerIds(targetIds), { kind: "agent", id: agentId });
-  const read = await queryRisingWaveInbox(pool, `SELECT target_id, latest_seq, max_mention_seq, last_read_seq
-    FROM ${UNIFIED_CHAIN_VIEWS.agentInbox}
-    WHERE agent_id = $1 AND target_id = ANY($2)`, [agentId, [...targetIds]]);
-  const rows = read.result.rows.filter((row) => !revoked.has(String(row.target_id))).map((row): AgentInboxChainSeqRow => ({
-    targetId: String(row.target_id),
-    latestSeq: toNullableNumber(row.latest_seq),
-    maxMentionSeq: toNullableNumber(row.max_mention_seq),
-    lastReadSeq: Number(row.last_read_seq ?? 0),
-    inAgentInbox: true,
-    targetLatestSeq: null,
-  }));
+  const rows: AgentInboxChainSeqRow[] = override
+    ? (await override.queryAgentInboxRows(agentId, { targetIds }))
+      .filter((row) => !revoked.has(row.targetId))
+      .map((row): AgentInboxChainSeqRow => ({
+        targetId: row.targetId,
+        latestSeq: row.latestSeq,
+        maxMentionSeq: row.maxMentionSeq,
+        lastReadSeq: row.lastReadSeq,
+        inAgentInbox: true,
+        targetLatestSeq: null,
+      }))
+    : (await queryRisingWaveInbox(pool!, `SELECT target_id, latest_seq, max_mention_seq, last_read_seq
+      FROM ${UNIFIED_CHAIN_VIEWS.agentInbox}
+      WHERE agent_id = $1 AND target_id = ANY($2)`, [agentId, [...targetIds]])).result.rows
+      .filter((row) => !revoked.has(String(row.target_id)))
+      .map((row): AgentInboxChainSeqRow => ({
+        targetId: String(row.target_id),
+        latestSeq: toNullableNumber(row.latest_seq),
+        maxMentionSeq: toNullableNumber(row.max_mention_seq),
+        lastReadSeq: Number(row.last_read_seq ?? 0),
+        inAgentInbox: true,
+        targetLatestSeq: null,
+      }));
   const found = new Set(rows.map((row) => row.targetId));
   const missing = [...new Set(targetIds)].filter((targetId) => !found.has(targetId));
   if (missing.length === 0) return rows;
   const readable = missing.filter((targetId) => !revoked.has(targetId));
-  const targetRead = readable.length === 0 ? { result: { rows: [] as Array<Record<string, unknown>> } } : await queryRisingWaveInbox(pool, `SELECT target_id, latest_seq
-    FROM rw_target_latest_v4
-    WHERE target_id = ANY($1)`, [readable]);
-  const targetLatest = new Map(targetRead.result.rows.map((row) => [String(row.target_id), toNullableNumber(row.latest_seq)] as const));
+  const targetLatest = readable.length === 0
+    ? new Map<string, number | null>()
+    : override
+      ? await override.queryTargetLatestSeqs(readable)
+      : new Map((await queryRisingWaveInbox(pool!, `SELECT target_id, latest_seq
+          FROM rw_target_latest_v4
+          WHERE target_id = ANY($1)`, [readable])).result.rows
+          .map((row) => [String(row.target_id), toNullableNumber(row.latest_seq)] as const));
   return [...rows, ...missing.map((targetId): AgentInboxChainSeqRow => ({
     targetId,
     latestSeq: null,
@@ -21372,7 +21411,7 @@ export async function listAgentInboxWithShownTargets(
   pageRows: AgentInboxChainRow[];
 }> {
   const pool = getRisingWaveInboxPool();
-  if (!pool) throw new AgentInboxUnavailableError("Agent inbox source is not configured");
+  if (!pool && !getAgentInboxReadSourceOverride()) throw new AgentInboxUnavailableError("Agent inbox source is not configured");
   let totals: AgentInboxTotals;
   let dmRows: AgentInboxChainRow[];
   let mentionRows: AgentInboxChainRow[];
@@ -21623,7 +21662,7 @@ export async function listAgentInboxRowsForTargets(
   otherUnread: { conversations: number; messages: number; mentions: number; dms: number; waiting?: number };
 }> {
   const pool = getRisingWaveInboxPool();
-  if (!pool) throw new AgentInboxUnavailableError("Agent inbox source is not configured");
+  if (!pool && !getAgentInboxReadSourceOverride()) throw new AgentInboxUnavailableError("Agent inbox source is not configured");
   const newestSeqByTarget = new Map<string, number>();
   for (const target of targets) {
     newestSeqByTarget.set(target.channelId, Math.max(target.newestSeq, newestSeqByTarget.get(target.channelId) ?? 0));
@@ -21718,7 +21757,7 @@ export async function readAgentInboxChainRowsForDismiss(
   opts: { beforeSeq: number; limit: number } | { targetIds: readonly string[] },
 ): Promise<AgentInboxChainRow[]> {
   const pool = getRisingWaveInboxPool();
-  if (!pool) throw new AgentInboxUnavailableError("Agent inbox source is not configured");
+  if (!pool && !getAgentInboxReadSourceOverride()) throw new AgentInboxUnavailableError("Agent inbox source is not configured");
   let rows: AgentInboxChainRow[];
   try {
     if ("targetIds" in opts) {
